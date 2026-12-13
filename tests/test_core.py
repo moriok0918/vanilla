@@ -4,7 +4,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import core
-from core import extract_with_groq, extract_with_regex, simulate, slice_relevant_text
+from core import (
+    extract_with_groq,
+    extract_with_regex,
+    html_to_text,
+    simulate,
+    slice_relevant_text,
+)
 
 SAMPLE = """
 給与情報
@@ -67,7 +73,41 @@ def test_groq_prompt_braces_not_treated_as_format_fields(monkeypatch):
         return '{"courses": [{"minutes": 60, "back_min": 12000, "back_max": 17200}]}'
 
     monkeypatch.setattr(core, "_groq_chat", fake_chat)
-    cond = extract_with_groq("dummy", "model", "60分バック12,000円")
-    assert "60分バック12,000円" in captured["prompt"]
+    cond = extract_with_groq("dummy", "model", "60分バック12,000円～17,200円")
+    assert "60分バック12,000円～17,200円" in captured["prompt"]
     assert '"courses"' in captured["prompt"]
     assert cond.courses[0].back_max == 17200
+
+
+def test_groq_daily_pay_examples_not_taken_as_course_backs(monkeypatch):
+    # 勤務時間・日給・給与例しか書かれていない求人で、LLMがそれらを
+    # コース別バックに読み替えても、記載と照合して落とす
+    def fake_chat(api_key, model, messages, json_mode=False):
+        return (
+            '{"courses": ['
+            '{"minutes": 300, "back_min": 168000, "back_max": 168000},'
+            '{"minutes": 540, "back_min": 130000, "back_max": 130000},'
+            '{"minutes": 600, "back_min": 100000, "back_max": null}'
+            '], "trial_daily_pay": 130000, "missing_questions": ["保証は？"]}'
+        )
+
+    monkeypatch.setattr(core, "_groq_chat", fake_chat)
+    sliced = (
+        "給与例\n5時間で･･･ | 70,000円 | 8時間で･･･ | 112,000円 | "
+        "12時間で･･･ | 168,000円\n"
+        "体入給与 日給130,000円\n"
+        "初日の給与 10時間勤務で 10万円以上\n"
+        "1日の接客数 5〜15人 1回の平均接客時間 50分"
+    )
+    cond = extract_with_groq("dummy", "model", sliced)
+    assert cond.courses == []
+    assert cond.trial_daily_pay == 130000
+    assert any("コース" in q for q in cond.missing_questions)
+
+
+def test_html_to_text_keeps_table_row_together():
+    html = (
+        "<table><tr><td>5時間で</td><td>70,000円</td>"
+        "<td>12時間で</td><td>168,000円</td></tr></table>"
+    )
+    assert "5時間で | 70,000円 | 12時間で | 168,000円" in html_to_text(html)

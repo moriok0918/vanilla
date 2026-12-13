@@ -103,6 +103,17 @@ def html_to_text(html: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["script", "style", "noscript", "svg", "form", "iframe"]):
         tag.decompose()
+    # 表の行はセル同士の対応（例: 給与例の「5時間で 70,000円」）を壊さないよう
+    # 1行にまとめる。セルごとに改行すると、切り取り時に時間と金額が離れて
+    # LLMが別の行の金額と結び付けてしまう。
+    for tr in reversed(soup.find_all("tr")):
+        cells = [
+            cell.get_text(" ", strip=True)
+            for cell in tr.find_all(["th", "td"], recursive=False)
+        ]
+        cells = [c for c in cells if c]
+        if cells:
+            tr.replace_with("\n" + " | ".join(cells) + "\n")
     lines = [line.strip() for line in soup.get_text("\n").splitlines()]
     return "\n".join(line for line in lines if line)
 
@@ -235,6 +246,17 @@ def _fill_missing_questions(cond: Conditions) -> None:
 
 
 def _check_contradictions(cond: Conditions) -> None:
+    # コース時間が長いのにバックが下がるのは、求人の矛盾か抽出誤りのどちらか。
+    ordered = sorted(cond.courses, key=lambda c: c.minutes)
+    for shorter, longer in zip(ordered, ordered[1:]):
+        shorter_low = shorter.back_min or shorter.back_max
+        longer_high = longer.back_max or longer.back_min
+        if shorter_low and longer_high and longer_high < shorter_low:
+            cond.contradictions.append(
+                f"{longer.minutes}分コースのバック（{longer_high:,}円）が"
+                f"{shorter.minutes}分コース（{shorter_low:,}円）より低く、"
+                "求人記載の矛盾か抽出誤りの可能性があります"
+            )
     if cond.courses and cond.clients_per_day_max and cond.avg_minutes:
         needed = cond.clients_per_day_max * cond.avg_minutes
         if needed >= 12 * 60:
@@ -254,6 +276,12 @@ EXTRACTION_PROMPT = """あなたは風俗求人ページから給与条件を抽
 書かれていない項目は null にし、推測で埋めないでください。
 宣伝用のモデルケース（日給○万円可能など）は条件と混ぜないでください。
 体験入店・出稼ぎ・通常在籍の保証は分けてください。
+courses は「1回の接客コース時間（分）」に対する「1本あたりの本人バック額」だけです。
+勤務時間（○時間勤務）、日給、給与例、初日の給与、月収、保証額を courses に入れないでください。
+「○時間」という勤務時間を分に換算してコース時間にしないでください。
+「○分」とバック額が同じ記載に明記されている場合だけ courses に入れ、
+evidence にはその記載をそのまま引用してください。
+コース別バックの記載がなければ courses は空配列にしてください。
 数字同士が矛盾する場合は contradictions に日本語で書いてください。
 
 JSON形式:
@@ -305,6 +333,57 @@ def _groq_chat(api_key: str, model: str, messages: list[dict], json_mode: bool =
     return resp.json()["choices"][0]["message"]["content"]
 
 
+_FULLWIDTH = str.maketrans("０１２３４５６７８９，", "0123456789,")
+
+
+def _amount_forms(amount: int) -> list[str]:
+    """求人テキスト中に現れうる金額の表記ゆれ。"""
+    forms = [f"{amount:,}", str(amount)]
+    if amount % 10_000 == 0:
+        forms.append(f"{amount // 10_000}万円")
+    elif amount % 1_000 == 0:
+        forms.append(f"{amount / 10_000:g}万円")
+    return forms
+
+
+def _validate_courses(courses: list[CourseBack], sliced_text: str) -> list[CourseBack]:
+    """LLMが返したコース別バックを、求人テキストの記載と照合して検証する。
+
+    「○分」と金額が同じ記載（次の「○分」が現れるまでの範囲）に
+    実際に書かれているものだけを残す。勤務時間（○時間）や日給・給与例の
+    金額をコースバックに読み替えた抽出は、ここで落ちる。
+    """
+    flat = re.sub(r"\s+", "", sliced_text.translate(_FULLWIDTH))
+    minute_positions = [m.start() for m in re.finditer(r"\d+分", flat)]
+    kept: list[CourseBack] = []
+    seen_minutes: set[int] = set()
+    for course in courses:
+        if not (30 <= course.minutes <= 300) or course.minutes in seen_minutes:
+            continue
+        amounts = [a for a in (course.back_min, course.back_max) if a]
+        if not amounts or any(a <= 0 for a in amounts):
+            continue
+        if course.back_min and course.back_max and course.back_max < course.back_min:
+            continue
+        grounded = False
+        for m in re.finditer(rf"(?<!\d){course.minutes}分", flat):
+            start = max(0, m.start() - 30)
+            later = [p for p in minute_positions if p > m.start()]
+            end = min(later[0] if later else len(flat), m.end() + 70)
+            segment = flat[start:end]
+            if all(
+                any(form in segment for form in _amount_forms(amount))
+                for amount in amounts
+            ):
+                grounded = True
+                break
+        if grounded:
+            seen_minutes.add(course.minutes)
+            kept.append(course)
+    kept.sort(key=lambda c: c.minutes)
+    return kept
+
+
 def extract_with_groq(api_key: str, model: str, sliced_text: str) -> Conditions:
     content = _groq_chat(
         api_key, model,
@@ -322,7 +401,8 @@ def extract_with_groq(api_key: str, model: str, sliced_text: str) -> Conditions:
                 back_max=c.get("back_max"),
                 evidence=str(c.get("evidence", ""))[:80],
             ))
-    cond.courses.sort(key=lambda c: c.minutes)
+    # LLMの抽出をそのまま信じず、求人テキストの記載と照合してから使う
+    cond.courses = _validate_courses(cond.courses, sliced_text)
     cond.clients_per_day_min = data.get("clients_per_day_min")
     cond.clients_per_day_max = data.get("clients_per_day_max")
     cond.avg_minutes = data.get("avg_minutes")
@@ -336,6 +416,10 @@ def extract_with_groq(api_key: str, model: str, sliced_text: str) -> Conditions:
     cond.missing_questions = [str(x) for x in (data.get("missing_questions") or [])]
     if not cond.missing_questions:
         _fill_missing_questions(cond)
+    if not cond.courses and not any("コース" in q for q in cond.missing_questions):
+        cond.missing_questions.insert(
+            0, "コースごとのバック額（率か固定額か）はいくらですか"
+        )
     _check_contradictions(cond)
     return cond
 

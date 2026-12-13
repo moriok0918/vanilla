@@ -47,6 +47,18 @@ def yen(n: int | None) -> str:
     return "未記載" if n is None else f"{n:,}円"
 
 
+def back_range(back_min: int | None, back_max: int | None) -> str:
+    if back_min and back_max:
+        if back_min == back_max:
+            return f"{back_min:,}円"
+        return f"{back_min:,}円〜{back_max:,}円"
+    if back_min:
+        return f"{back_min:,}円〜"
+    if back_max:
+        return f"〜{back_max:,}円"
+    return "未記載"
+
+
 def run_extraction(text: str) -> tuple[Conditions, str]:
     sliced = slice_relevant_text(text)
     api_key = get_api_key()
@@ -63,7 +75,7 @@ def render_conditions(cond: Conditions) -> None:
     if cond.courses:
         for c in cond.courses:
             st.write(
-                f"- {c.minutes}分コース バック: {yen(c.back_min)}〜{yen(c.back_max)}"
+                f"- {c.minutes}分コース バック: {back_range(c.back_min, c.back_max)}"
             )
     else:
         st.write("- コース別バック: 未記載")
