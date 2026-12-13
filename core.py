@@ -308,7 +308,8 @@ def _groq_chat(api_key: str, model: str, messages: list[dict], json_mode: bool =
 def extract_with_groq(api_key: str, model: str, sliced_text: str) -> Conditions:
     content = _groq_chat(
         api_key, model,
-        [{"role": "user", "content": EXTRACTION_PROMPT.format(text=sliced_text)}],
+        # プロンプト内のJSONの波括弧を str.format が置換対象と誤認するため replace を使う
+        [{"role": "user", "content": EXTRACTION_PROMPT.replace("{text}", sliced_text)}],
         json_mode=True,
     )
     data = json.loads(content)

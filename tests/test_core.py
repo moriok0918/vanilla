@@ -3,7 +3,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core import extract_with_regex, simulate, slice_relevant_text
+import core
+from core import extract_with_groq, extract_with_regex, simulate, slice_relevant_text
 
 SAMPLE = """
 給与情報
@@ -56,3 +57,17 @@ def test_simulate_guarantee_and_deduction():
 def test_slice_keeps_pay_lines():
     sliced = slice_relevant_text("関係ない行\nバック 12,000円\n別の行\n" * 5)
     assert "バック" in sliced
+
+
+def test_groq_prompt_braces_not_treated_as_format_fields(monkeypatch):
+    captured = {}
+
+    def fake_chat(api_key, model, messages, json_mode=False):
+        captured["prompt"] = messages[0]["content"]
+        return '{"courses": [{"minutes": 60, "back_min": 12000, "back_max": 17200}]}'
+
+    monkeypatch.setattr(core, "_groq_chat", fake_chat)
+    cond = extract_with_groq("dummy", "model", "60分バック12,000円")
+    assert "60分バック12,000円" in captured["prompt"]
+    assert '"courses"' in captured["prompt"]
+    assert cond.courses[0].back_max == 17200
