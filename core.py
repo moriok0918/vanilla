@@ -1,0 +1,383 @@
+"""Core logic for the soapland job-posting daily-pay simulator.
+
+Design rules (from the SLC design):
+- Never invent a value that the posting does not state. Missing fields stay
+  None and are shown as 未記載, with a question to ask the shop.
+- Money math is deterministic Python, never the LLM.
+- Trial-entry / dekasegi / regular guarantees are separate modes and are
+  never mixed into one number.
+- The LLM (Groq) only extracts conditions and answers questions grounded in
+  the extracted JSON + the sliced posting text.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import socket
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_MODEL = "openai/gpt-oss-120b"
+MAX_PAGE_BYTES = 2_000_000
+MAX_SLICE_CHARS = 6_000
+
+KEYWORDS = (
+    "バック", "保証", "雑費", "日給", "接客", "勤務", "コース", "指名",
+    "寮", "交通費", "検査", "体入", "体験入店", "出稼ぎ", "給与", "手取り",
+    "送迎", "罰金", "ノルマ", "撮影", "衣装", "入店祝い", "ボーナス",
+)
+
+
+# --------------------------------------------------------------------------
+# Fetching (with basic SSRF guard)
+# --------------------------------------------------------------------------
+
+class FetchError(Exception):
+    pass
+
+
+def _assert_public_host(hostname: str) -> None:
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except socket.gaierror as exc:
+        raise FetchError(f"ホスト名を解決できません: {hostname}") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (
+            ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+        ):
+            raise FetchError("プライベートIPへのアクセスは禁止されています")
+
+
+def fetch_page_text(url: str) -> str:
+    """Fetch a posting page and return visible text. Raises FetchError."""
+    session = requests.Session()
+    current = url.strip()
+    for _ in range(5):  # manual redirects, validating each hop
+        parsed = urlparse(current)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise FetchError("http/https のURLを入力してください")
+        _assert_public_host(parsed.hostname)
+        try:
+            resp = session.get(
+                current,
+                timeout=15,
+                allow_redirects=False,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; VanillaSimulator/0.1)"},
+                stream=True,
+            )
+        except requests.RequestException as exc:
+            raise FetchError(f"ページを取得できませんでした: {exc}") from exc
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location")
+            if not location:
+                raise FetchError("リダイレクト先がありません")
+            current = requests.compat.urljoin(current, location)
+            continue
+        if resp.status_code != 200:
+            raise FetchError(
+                f"ページを取得できませんでした (HTTP {resp.status_code})。"
+                "本文の貼り付け入力を使ってください"
+            )
+        content_type = resp.headers.get("Content-Type", "")
+        if "html" not in content_type and "text" not in content_type:
+            raise FetchError("HTMLページではないようです。本文の貼り付け入力を使ってください")
+        raw = resp.raw.read(MAX_PAGE_BYTES + 1, decode_content=True)
+        if len(raw) > MAX_PAGE_BYTES:
+            raise FetchError("ページが大きすぎます。本文の貼り付け入力を使ってください")
+        resp.encoding = resp.apparent_encoding or "utf-8"
+        html = raw.decode(resp.encoding, errors="replace")
+        return html_to_text(html)
+    raise FetchError("リダイレクトが多すぎます")
+
+
+def html_to_text(html: str) -> str:
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "noscript", "svg", "form", "iframe"]):
+        tag.decompose()
+    lines = [line.strip() for line in soup.get_text("\n").splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
+def slice_relevant_text(text: str, max_chars: int = MAX_SLICE_CHARS) -> str:
+    """Keep only lines relevant to pay conditions (free-tier token budget)."""
+    lines = text.splitlines()
+    kept: list[str] = []
+    seen: set[int] = set()
+    for i, line in enumerate(lines):
+        if any(k in line for k in KEYWORDS):
+            for j in (i - 1, i, i + 1):
+                if 0 <= j < len(lines) and j not in seen:
+                    seen.add(j)
+                    kept.append(lines[j])
+    sliced = "\n".join(kept)
+    return sliced[:max_chars] if sliced else text[:max_chars]
+
+
+# --------------------------------------------------------------------------
+# Extraction schema
+# --------------------------------------------------------------------------
+
+@dataclass
+class CourseBack:
+    minutes: int
+    back_min: int | None = None
+    back_max: int | None = None
+    evidence: str = ""
+
+
+@dataclass
+class Conditions:
+    courses: list[CourseBack] = field(default_factory=list)
+    clients_per_day_min: int | None = None
+    clients_per_day_max: int | None = None
+    avg_minutes: int | None = None
+    trial_daily_pay: int | None = None          # 体験入店
+    dekasegi_guarantee: int | None = None       # 出稼ぎ保証
+    dekasegi_hours: int | None = None
+    regular_guarantee: int | None = None        # 通常在籍の保証額
+    daily_deduction: int | None = None          # 雑費など1日に引かれる金額
+    work_hours_text: str = ""
+    contradictions: list[str] = field(default_factory=list)
+    missing_questions: list[str] = field(default_factory=list)
+    source: str = "regex"  # or "groq"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "courses": [vars(c) for c in self.courses],
+            "clients_per_day": [self.clients_per_day_min, self.clients_per_day_max],
+            "avg_minutes": self.avg_minutes,
+            "trial_daily_pay": self.trial_daily_pay,
+            "dekasegi_guarantee": self.dekasegi_guarantee,
+            "dekasegi_hours": self.dekasegi_hours,
+            "regular_guarantee": self.regular_guarantee,
+            "daily_deduction": self.daily_deduction,
+            "work_hours_text": self.work_hours_text,
+            "contradictions": self.contradictions,
+            "missing_questions": self.missing_questions,
+        }
+
+
+def _yen(s: str) -> int:
+    return int(s.replace(",", "").replace("，", ""))
+
+
+def extract_with_regex(text: str) -> Conditions:
+    """Deterministic fallback extraction. Only states what the text states."""
+    cond = Conditions(source="regex")
+    flat = re.sub(r"\s+", " ", text).replace("〜", "～")
+
+    # Course backs: "60分12,000円～17,200円" / "60分バック 最大20,000～25,000円"
+    seen_minutes: set[int] = set()
+    for m in re.finditer(
+        r"(\d{2,3})\s*分[^。\n]{0,12}?([\d,]{4,})\s*円?\s*[～~\-−]\s*([\d,]{4,})\s*円",
+        flat,
+    ):
+        minutes = int(m.group(1))
+        if minutes in seen_minutes or not (30 <= minutes <= 300):
+            continue
+        seen_minutes.add(minutes)
+        cond.courses.append(CourseBack(
+            minutes=minutes,
+            back_min=_yen(m.group(2)),
+            back_max=_yen(m.group(3)),
+            evidence=m.group(0)[:80],
+        ))
+    cond.courses.sort(key=lambda c: c.minutes)
+
+    m = re.search(r"接客数[^0-9]{0,6}(\d+)\s*[～~\-−]\s*(\d+)\s*人", flat)
+    if m:
+        cond.clients_per_day_min = int(m.group(1))
+        cond.clients_per_day_max = int(m.group(2))
+
+    m = re.search(r"平均接客時間[^0-9]{0,6}(\d+)\s*分", flat)
+    if m:
+        cond.avg_minutes = int(m.group(1))
+
+    m = re.search(r"体入給与[^0-9]{0,8}日給\s*([\d,]+)\s*円", flat)
+    if m:
+        cond.trial_daily_pay = _yen(m.group(1))
+
+    m = re.search(r"1日\s*(\d+)\s*時間勤務で\s*[『「]?\s*([\d,]+)\s*円[』」]?\s*保証", flat)
+    if m:
+        cond.dekasegi_hours = int(m.group(1))
+        cond.dekasegi_guarantee = _yen(m.group(2))
+
+    m = re.search(r"勤務時間[^。\n]{0,30}?(\d{1,2}:\d{2}\s*[～~\-−]\s*\d{1,2}:\d{2})", flat)
+    if m:
+        cond.work_hours_text = m.group(1)
+
+    _fill_missing_questions(cond)
+    _check_contradictions(cond)
+    return cond
+
+
+def _fill_missing_questions(cond: Conditions) -> None:
+    q = cond.missing_questions
+    if not cond.courses:
+        q.append("コースごとのバック額（率か固定額か）はいくらですか")
+    elif any(c.back_min != c.back_max for c in cond.courses):
+        q.append("バックがレンジの下限になる場合と上限になる場合の条件は何ですか")
+    if cond.regular_guarantee is None:
+        q.append("通常在籍時の保証額・適用期間・適用条件は何ですか")
+    if cond.daily_deduction is None:
+        q.append("雑費など1日に引かれる金額の内訳と合計はいくらですか")
+    q.append("割引やイベント時にバックはどう変わりますか")
+    q.append("指名料の本人取り分はいくらですか")
+
+
+def _check_contradictions(cond: Conditions) -> None:
+    if cond.courses and cond.clients_per_day_max and cond.avg_minutes:
+        needed = cond.clients_per_day_max * cond.avg_minutes
+        if needed >= 12 * 60:
+            cond.contradictions.append(
+                f"接客数上限{cond.clients_per_day_max}人×平均{cond.avg_minutes}分"
+                f"＝接客だけで{needed // 60}時間になり、休憩・片付けを入れると"
+                "現実の拘束時間を超えます"
+            )
+
+
+# --------------------------------------------------------------------------
+# Groq extraction + Q&A
+# --------------------------------------------------------------------------
+
+EXTRACTION_PROMPT = """あなたは風俗求人ページから給与条件を抽出する係です。
+以下の求人テキストに書かれていることだけを抽出し、JSONで返してください。
+書かれていない項目は null にし、推測で埋めないでください。
+宣伝用のモデルケース（日給○万円可能など）は条件と混ぜないでください。
+体験入店・出稼ぎ・通常在籍の保証は分けてください。
+数字同士が矛盾する場合は contradictions に日本語で書いてください。
+
+JSON形式:
+{
+  "courses": [{"minutes": 60, "back_min": 12000, "back_max": 17200, "evidence": "根拠の短い引用"}],
+  "clients_per_day_min": null, "clients_per_day_max": null,
+  "avg_minutes": null,
+  "trial_daily_pay": null,
+  "dekasegi_guarantee": null, "dekasegi_hours": null,
+  "regular_guarantee": null,
+  "daily_deduction": null,
+  "work_hours_text": "",
+  "contradictions": [],
+  "missing_questions": ["店に確認すべき質問"]
+}
+
+求人テキスト:
+---
+{text}
+---"""
+
+QA_SYSTEM_PROMPT = """あなたは求人ページの内容に基づいて質問に答える係です。
+ルール:
+- 根拠は、渡された抽出済み条件JSONと求人テキストだけです。
+- 書かれていないことは「未記載です」と答え、推測で埋めないでください。その場合は店への確認質問を1つ提示してください。
+- 金額の計算は、抽出済み条件の数字を使って式を示してください。レンジがある場合は幅で答えてください。
+- 体験入店・出稼ぎ・通常在籍の制度を混ぜないでください。
+- 求人の宣伝文句を事実として断定しないでください。「求人には〜と書かれています」と区別してください。
+- 簡潔に日本語で答えてください。"""
+
+
+def _groq_chat(api_key: str, model: str, messages: list[dict], json_mode: bool = False) -> str:
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.1,
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    resp = requests.post(
+        GROQ_ENDPOINT,
+        headers={"Authorization": f"Bearer {api_key}"},
+        json=payload,
+        timeout=60,
+    )
+    if resp.status_code == 429:
+        raise RuntimeError("Groq無料枠のレート制限に達しました。少し待って再試行してください")
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]["content"]
+
+
+def extract_with_groq(api_key: str, model: str, sliced_text: str) -> Conditions:
+    content = _groq_chat(
+        api_key, model,
+        [{"role": "user", "content": EXTRACTION_PROMPT.format(text=sliced_text)}],
+        json_mode=True,
+    )
+    data = json.loads(content)
+    cond = Conditions(source="groq")
+    for c in data.get("courses") or []:
+        if c.get("minutes"):
+            cond.courses.append(CourseBack(
+                minutes=int(c["minutes"]),
+                back_min=c.get("back_min"),
+                back_max=c.get("back_max"),
+                evidence=str(c.get("evidence", ""))[:80],
+            ))
+    cond.courses.sort(key=lambda c: c.minutes)
+    cond.clients_per_day_min = data.get("clients_per_day_min")
+    cond.clients_per_day_max = data.get("clients_per_day_max")
+    cond.avg_minutes = data.get("avg_minutes")
+    cond.trial_daily_pay = data.get("trial_daily_pay")
+    cond.dekasegi_guarantee = data.get("dekasegi_guarantee")
+    cond.dekasegi_hours = data.get("dekasegi_hours")
+    cond.regular_guarantee = data.get("regular_guarantee")
+    cond.daily_deduction = data.get("daily_deduction")
+    cond.work_hours_text = str(data.get("work_hours_text") or "")
+    cond.contradictions = [str(x) for x in (data.get("contradictions") or [])]
+    cond.missing_questions = [str(x) for x in (data.get("missing_questions") or [])]
+    if not cond.missing_questions:
+        _fill_missing_questions(cond)
+    _check_contradictions(cond)
+    return cond
+
+
+def answer_question(
+    api_key: str, model: str, cond: Conditions, sliced_text: str,
+    history: list[dict], question: str,
+) -> str:
+    context = (
+        "抽出済み条件JSON:\n" + json.dumps(cond.to_dict(), ensure_ascii=False)
+        + "\n\n求人テキスト（抜粋）:\n" + sliced_text
+    )
+    messages = [
+        {"role": "system", "content": QA_SYSTEM_PROMPT},
+        {"role": "user", "content": context},
+        {"role": "assistant", "content": "承知しました。この求人の記載に基づいて答えます。"},
+        *history[-6:],
+        {"role": "user", "content": question},
+    ]
+    return _groq_chat(api_key, model, messages)
+
+
+# --------------------------------------------------------------------------
+# Simulator (deterministic)
+# --------------------------------------------------------------------------
+
+def simulate(
+    course: CourseBack,
+    counts: list[int],
+    daily_deduction: int,
+    regular_guarantee: int | None,
+) -> list[dict[str, Any]]:
+    """Daily-pay range per client count. Deduction/guarantee are explicit inputs."""
+    rows = []
+    for n in counts:
+        low = (course.back_min or 0) * n
+        high = (course.back_max or course.back_min or 0) * n
+        if regular_guarantee:
+            low = max(low, regular_guarantee)
+            high = max(high, regular_guarantee)
+        rows.append({
+            "count": n,
+            "low": low - daily_deduction,
+            "high": high - daily_deduction,
+        })
+    return rows
