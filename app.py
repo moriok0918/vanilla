@@ -165,6 +165,32 @@ def render_listing(shops: list[dict], total: int | None = None) -> None:
         f"高い順に並べました（金額あり{found}件／未記載{missing}件／"
         f"取得失敗{failed}件）。未記載の店舗は推測で埋めていません。"
     )
+    def short_name(name: str) -> str:
+        return name[:18] + "..." if len(name) > 18 else name
+
+    rows = []
+    for shop in shops:
+        if shop["error"]:
+            pay = "取得失敗"
+        elif shop["trial_daily_pay"]:
+            pay = yen(shop["trial_daily_pay"])
+        else:
+            pay = "未記載"
+        rows.append({
+            "店名": short_name(shop["name"]),
+            "体験入店の日給": pay,
+            "店舗ページ": shop["url"],
+        })
+    st.dataframe(
+        rows,
+        hide_index=True,
+        use_container_width=True,
+        column_config={
+            "店舗ページ": st.column_config.LinkColumn(
+                "店舗ページ", display_text="開く"
+            ),
+        },
+    )
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["店名", "体験入店の日給", "根拠の記載", "店舗ページURL"])
@@ -181,15 +207,6 @@ def render_listing(shops: list[dict], total: int | None = None) -> None:
         file_name="trial_pay_listing.csv",
         mime="text/csv",
     )
-    for shop in shops:
-        if shop["error"]:
-            pay = "取得失敗"
-        elif shop["trial_daily_pay"]:
-            pay = yen(shop["trial_daily_pay"])
-        else:
-            pay = "未記載"
-        evidence = f"（根拠: {shop['evidence']}）" if shop.get("evidence") else ""
-        st.write(f"- [{shop['name']}]({shop['url']}): {pay}{evidence}")
 
 
 def main() -> None:
