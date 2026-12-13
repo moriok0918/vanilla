@@ -8,6 +8,7 @@ URLは画面に出さない。
 from __future__ import annotations
 
 import csv
+import html as html_lib
 import io
 import threading
 import time
@@ -115,7 +116,9 @@ def render_listing(
     def short_name(name: str) -> str:
         return name[:18] + "..." if len(name) > 18 else name
 
-    rows = []
+    # 「開く」のセル全体をクリックできるよう、HTMLテーブルで表示する
+    cell = "padding:6px 10px;border-bottom:1px solid rgba(128,128,128,.3)"
+    body_rows = []
     for shop in shops:
         if shop["error"]:
             pay = "取得失敗"
@@ -123,22 +126,24 @@ def render_listing(
             pay = yen(shop["trial_daily_pay"])
         else:
             pay = "未記載"
-        rows.append({
-            "店名": short_name(shop["name"]),
-            "体験入店の日給": pay,
-            "店舗ページ": shop["url"],
-        })
-    st.dataframe(
-        rows,
-        hide_index=True,
-        use_container_width=True,
-        # 全行が入る高さにして、テーブル内のスクロールを無くす
-        height=38 + 35 * len(rows),
-        column_config={
-            "店舗ページ": st.column_config.LinkColumn(
-                "店舗ページ", display_text="開く"
-            ),
-        },
+        name = html_lib.escape(short_name(shop["name"]))
+        url = html_lib.escape(shop["url"], quote=True)
+        body_rows.append(
+            f'<tr><td style="{cell}">{name}</td>'
+            f'<td style="{cell};text-align:right">{pay}</td>'
+            f'<td style="padding:0;border-bottom:1px solid rgba(128,128,128,.3)">'
+            f'<a href="{url}" target="_blank" rel="noopener" '
+            f'style="display:block;padding:6px 10px;text-align:center">開く</a>'
+            f"</td></tr>"
+        )
+    st.markdown(
+        '<table style="width:100%;border-collapse:collapse">'
+        f'<tr><th style="{cell};text-align:left">店名</th>'
+        f'<th style="{cell};text-align:right">体験入店の日給</th>'
+        f'<th style="{cell}">店舗ページ</th></tr>'
+        + "".join(body_rows)
+        + "</table>",
+        unsafe_allow_html=True,
     )
     buffer = io.StringIO()
     writer = csv.writer(buffer)
