@@ -9,9 +9,12 @@ from core import (
     extract_shop_name,
     extract_with_groq,
     extract_with_regex,
+    extract_trial_pay,
+    fetch_shop_trial_pays,
     fill_missing_from_regex,
     html_to_text,
     normalize_work_hours,
+    parse_shop_links,
     simulate,
     slice_relevant_text,
 )
@@ -152,6 +155,52 @@ def test_fill_missing_from_regex():
     ]
     # 店舗情報の公式表記を優先する
     assert cond.work_hours_text == "7:00～24:00の間で好きな時間でOK"
+
+
+LISTING_HTML = """
+<html><body>
+<div class="shop">
+  <h3><a href="/elegaku/">エレガンス学院</a></h3>
+  <a href="/elegaku/"><img alt="エレガンス学院"></a>
+  <p>こだわり一覧 個室待機 送迎あり</p>
+  <table><tr><td>勤務地</td><td>川崎</td><td>給与</td><td>日給130,000円以上</td></tr></table>
+</div>
+<div class="shop">
+  <h3><a href="/BijoKawasaki4610/">川崎美女革命</a></h3>
+  <p>こだわり一覧 個室待機</p>
+  <table><tr><td>勤務地</td><td>川崎</td><td>給与</td><td>日給100,000円以上</td></tr></table>
+</div>
+<div class="pickup">
+  <h3><a href="/pickupshop/">PICK UPの店</a>関内／デリヘル</h3>
+</div>
+<a href="/area_3050/biz_1/">川崎</a>
+</body></html>
+"""
+
+
+def test_parse_shop_links_excludes_pickup_ads():
+    shops = parse_shop_links(LISTING_HTML, "https://kanto.qzin.jp/area_3050/biz_1/")
+    assert shops == [
+        {"name": "エレガンス学院", "url": "https://kanto.qzin.jp/elegaku/"},
+        {"name": "川崎美女革命", "url": "https://kanto.qzin.jp/BijoKawasaki4610/"},
+    ]
+
+
+def test_extract_trial_pay():
+    assert extract_trial_pay("体入給与 日給130,000円 給与保証 あり") == 130000
+    assert extract_trial_pay("体験入店保証額「最大10万円」") == 100000
+    assert extract_trial_pay("日給150,000円以上") is None
+
+
+def test_fetch_shop_trial_pays():
+    pages = {
+        "https://kanto.qzin.jp/elegaku/": "店 名 | エレガンス学院\n体入給与 日給130,000円",
+        "https://kanto.qzin.jp/BijoKawasaki4610/": "店 名 | 川崎美女革命\n給与情報のみ",
+    }
+    shops = parse_shop_links(LISTING_HTML, "https://kanto.qzin.jp/area_3050/biz_1/")
+    results = fetch_shop_trial_pays(shops, fetch=lambda url: pages[url])
+    assert results[0]["trial_daily_pay"] == 130000
+    assert results[1]["trial_daily_pay"] is None
 
 
 def test_html_to_text_keeps_table_row_together():

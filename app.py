@@ -21,7 +21,10 @@ from core import (
     extract_with_groq,
     fill_missing_from_regex,
     extract_with_regex,
-    fetch_page_text,
+    fetch_page_html,
+    fetch_shop_trial_pays,
+    html_to_text,
+    parse_shop_links,
     slice_relevant_text,
 )
 
@@ -147,6 +150,22 @@ def render_qa(cond: Conditions, sliced: str) -> None:
     history.append({"role": "assistant", "content": answer})
 
 
+def render_listing(shops: list[dict]) -> None:
+    st.subheader("店舗一覧（体験入店の日給）")
+    st.caption(
+        f"一覧ページの掲載店舗{len(shops)}件について、各店舗ページから"
+        "体験入店の日給を抽出しました。未記載の店舗は推測で埋めていません。"
+    )
+    for shop in shops:
+        if shop["error"]:
+            pay = "取得失敗"
+        elif shop["trial_daily_pay"]:
+            pay = yen(shop["trial_daily_pay"])
+        else:
+            pay = "未記載"
+        st.write(f"- [{shop['name']}]({shop['url']}): {pay}")
+
+
 def main() -> None:
     st.set_page_config(page_title="ソープ求人 日給シミュレータ", page_icon="🧮")
     st.markdown(
@@ -157,11 +176,14 @@ def main() -> None:
     st.title("ソープ求人 日給シミュレータ")
     st.caption(
         "求人URLを入力すると、記載条件を抽出し、"
-        "その求人内容に基づいて質問に答えます。未記載の条件は推測で埋めません。"
+        "その求人内容に基づいて質問に答えます。"
+        "エリア一覧ページのURLでは、各店舗の店名と体験入店の日給を抽出します。"
+        "未記載の条件は推測で埋めません。"
         "18歳未満の方は利用できません。入力URLと履歴は保存されません。"
     )
 
     text: str | None = None
+    listing_shops: list[dict] | None = None
     with st.form("url_form", enter_to_submit=False, border=False):
         url = st.text_input(
             "求人情報のURL", placeholder="https://example.com/job/", key="job_url"
@@ -178,10 +200,20 @@ def main() -> None:
             )
             try:
                 with st.spinner("求人ページを取得しています…"):
-                    text = fetch_page_text(url)
+                    html = fetch_page_html(url)
+                shops = parse_shop_links(html, url)
+                if len(shops) >= 3:
+                    # エリア一覧ページ: 各店舗ページから体入日給を集める
+                    with st.spinner(f"掲載店舗{len(shops)}件を確認しています…"):
+                        listing_shops = fetch_shop_trial_pays(shops)
+                else:
+                    text = html_to_text(html)
             except FetchError as exc:
                 st.error(str(exc))
 
+    if listing_shops is not None:
+        st.session_state["listing_shops"] = listing_shops
+        st.session_state.pop("conditions", None)
     if text:
         with st.spinner("条件を抽出しています…"):
             cond, sliced = run_extraction(text)
@@ -189,7 +221,10 @@ def main() -> None:
         st.session_state["sliced"] = sliced
         st.session_state["qa_history"] = []
         st.session_state["qa_count"] = 0
+        st.session_state.pop("listing_shops", None)
 
+    if st.session_state.get("listing_shops"):
+        render_listing(st.session_state["listing_shops"])
     cond: Conditions | None = st.session_state.get("conditions")
     if cond:
         render_conditions(cond)

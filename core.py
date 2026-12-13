@@ -18,7 +18,7 @@ import re
 import socket
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -57,8 +57,8 @@ def _assert_public_host(hostname: str) -> None:
             raise FetchError("プライベートIPへのアクセスは禁止されています")
 
 
-def fetch_page_text(url: str) -> str:
-    """Fetch a posting page and return visible text. Raises FetchError."""
+def fetch_page_html(url: str) -> str:
+    """Fetch a posting page and return its HTML. Raises FetchError."""
     session = requests.Session()
     current = url.strip()
     for _ in range(5):  # manual redirects, validating each hop
@@ -94,9 +94,13 @@ def fetch_page_text(url: str) -> str:
         if len(raw) > MAX_PAGE_BYTES:
             raise FetchError("ページが大きすぎます。本文の貼り付け入力を使ってください")
         resp.encoding = resp.apparent_encoding or "utf-8"
-        html = raw.decode(resp.encoding, errors="replace")
-        return html_to_text(html)
+        return raw.decode(resp.encoding, errors="replace")
     raise FetchError("リダイレクトが多すぎます")
+
+
+def fetch_page_text(url: str) -> str:
+    """Fetch a posting page and return visible text. Raises FetchError."""
+    return html_to_text(fetch_page_html(url))
 
 
 def html_to_text(html: str) -> str:
@@ -131,6 +135,110 @@ def slice_relevant_text(text: str, max_chars: int = MAX_SLICE_CHARS) -> str:
                     kept.append(lines[j])
     sliced = "\n".join(kept)
     return sliced[:max_chars] if sliced else text[:max_chars]
+
+
+# --------------------------------------------------------------------------
+# Area listing pages (shop name + trial-entry daily pay per shop)
+# --------------------------------------------------------------------------
+
+_RESERVED_SLUG_PREFIXES = (
+    "area_", "biz_", "special", "mypage", "search", "ranking", "group",
+)
+
+
+def parse_shop_links(html: str, base_url: str, limit: int = 20) -> list[dict]:
+    """エリア一覧ページから掲載店舗のリンクを取り出す。
+
+    一覧ページ自体には体験入店の日給が載っていないため、各店舗ページを
+    たどる必要がある。PICK UP広告やエリアPRは、こだわり一覧と給与表を
+    持つ通常掲載の枠に入っていないことで除外する。
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    base_host = urlparse(base_url).hostname
+    shops: list[dict] = []
+    seen_urls: set[str] = set()
+    for anchor in soup.find_all("a", href=True):
+        url = urljoin(base_url, anchor["href"])
+        parsed = urlparse(url)
+        if parsed.hostname != base_host or url in seen_urls:
+            continue
+        segments = [s for s in parsed.path.split("/") if s]
+        if len(segments) != 1:
+            continue
+        slug = segments[0]
+        if slug.startswith(_RESERVED_SLUG_PREFIXES) or "." in slug:
+            continue
+        # 通常掲載の枠（こだわり一覧＋給与表）の中のリンクだけを残す
+        node = anchor
+        in_listing = False
+        for _ in range(7):
+            node = node.parent
+            if node is None:
+                break
+            # 他店舗のリンクまで含む祖先は一覧全体なので、それ以上登らない
+            slugs = {
+                s[0]
+                for link in node.find_all("a", href=True)
+                if len(s := [p for p in urlparse(
+                    urljoin(base_url, link["href"])).path.split("/") if p]) == 1
+            }
+            if len(slugs) > 1:
+                break
+            text = node.get_text(" ", strip=True)
+            if len(text) > 3000:
+                break
+            if "こだわり一覧" in text and "給与" in text:
+                in_listing = True
+                break
+        if not in_listing:
+            continue
+        name = anchor.get_text(" ", strip=True)
+        if not name:
+            img = anchor.find("img")
+            name = (img.get("alt") or "").strip() if img else ""
+        seen_urls.add(url)
+        shops.append({"name": name or slug, "url": url})
+        if len(shops) >= limit:
+            break
+    return shops
+
+
+def extract_trial_pay(text: str) -> int | None:
+    """体験入店の日給を決定的に取り出す。無ければ None（推測しない）。"""
+    flat = re.sub(r"\s+", " ", text)
+    for pattern in (
+        r"体入給与[^0-9]{0,10}日給\s*([\d,]+)\s*円",
+        r"体験入店保証額[^0-9]{0,8}([\d,]+)\s*円",
+        r"体入保証[^0-9]{0,8}([\d,]+)\s*円",
+    ):
+        m = re.search(pattern, flat)
+        if m:
+            return _yen(m.group(1))
+    for pattern in (
+        r"体験入店保証額[^0-9]{0,8}([\d.]+)\s*万円",
+        r"体入保証[^0-9]{0,8}([\d.]+)\s*万円",
+    ):
+        m = re.search(pattern, flat)
+        if m:
+            return int(float(m.group(1)) * 10_000)
+    return None
+
+
+def fetch_shop_trial_pays(shops: list[dict], fetch=fetch_page_text) -> list[dict]:
+    """各店舗ページを取得し、店名と体験入店の日給を集める。"""
+    results: list[dict] = []
+    for shop in shops:
+        entry = {"name": shop["name"], "url": shop["url"],
+                 "trial_daily_pay": None, "error": ""}
+        try:
+            text = fetch(shop["url"])
+        except Exception as exc:
+            entry["error"] = str(exc)
+        else:
+            entry["name"] = extract_shop_name(text) or shop["name"]
+            entry["trial_daily_pay"] = extract_trial_pay(text)
+        results.append(entry)
+    return results
 
 
 # --------------------------------------------------------------------------
@@ -291,9 +399,7 @@ def extract_with_regex(text: str) -> Conditions:
     if m:
         cond.avg_minutes = int(m.group(1))
 
-    m = re.search(r"体入給与[^0-9]{0,8}日給\s*([\d,]+)\s*円", flat)
-    if m:
-        cond.trial_daily_pay = _yen(m.group(1))
+    cond.trial_daily_pay = extract_trial_pay(text)
 
     m = re.search(r"1日\s*(\d+)\s*時間勤務で\s*[『「]?\s*([\d,]+)\s*円[』」]?\s*保証", flat)
     if m:
