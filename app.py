@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import io
+from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
@@ -26,23 +27,46 @@ REGIONS = {
     "埼玉": "https://kanto.qzin.jp/saitama/biz_1/",
 }
 
-MAX_RUNS_PER_SESSION = 10
+CACHE_TTL_SECONDS = 12 * 60 * 60  # 12時間
+JST = timezone(timedelta(hours=9))
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
+def load_region(region: str) -> dict:
+    """地域の全店舗の体験入店の日給を取得する（12時間キャッシュ）。
+
+    キャッシュはサーバー側で全訪問者に共有されるため、2回目以降は
+    店舗ページを取り直さず即座に表示される。
+    """
+    url = REGIONS[region]
+    html = fetch_page_html(url)
+    shops, total = collect_listing_shops(html, url, max_shops=200, max_pages=15)
+    results = fetch_shop_trial_pays(shops)
+    return {
+        "shops": sort_by_trial_pay(results),
+        "total": total,
+        "region": region,
+        "fetched_at": datetime.now(JST).strftime("%Y-%m-%d %H:%M"),
+    }
 
 
 def yen(value: int) -> str:
     return f"{value:,}円"
 
 
-def render_listing(shops: list[dict], total: int | None = None) -> None:
+def render_listing(
+    shops: list[dict], total: int | None = None, fetched_at: str = ""
+) -> None:
     st.subheader("店舗一覧（体験入店の日給）")
     count = f"全{total}件中{len(shops)}件" if total else f"{len(shops)}件"
     found = sum(1 for s in shops if s["trial_daily_pay"])
     missing = sum(1 for s in shops if not s["trial_daily_pay"] and not s["error"])
     failed = sum(1 for s in shops if s["error"])
+    fetched = f"取得日時: {fetched_at}（12時間キャッシュ）" if fetched_at else ""
     st.caption(
         f"掲載店舗{count}について、各店舗ページから体験入店の日給を抽出し、"
         f"高い順に並べました（金額あり{found}件／未記載{missing}件／"
-        f"取得失敗{failed}件）。未記載の店舗は推測で埋めていません。"
+        f"取得失敗{failed}件）。未記載の店舗は推測で埋めていません。{fetched}"
     )
 
     def short_name(name: str) -> str:
@@ -101,37 +125,18 @@ def main() -> None:
 
     region = st.selectbox("地域", list(REGIONS))
     if st.button("確認する", type="primary"):
-        if st.session_state.get("run_count", 0) >= MAX_RUNS_PER_SESSION:
-            st.warning("このセッションの確認上限に達しました。再読み込みしてください。")
-        else:
-            st.session_state["run_count"] = st.session_state.get("run_count", 0) + 1
-            url = REGIONS[region]
-            try:
-                with st.spinner("一覧の全ページから店舗を集めています…"):
-                    html = fetch_page_html(url)
-                    shops, total = collect_listing_shops(
-                        html, url, max_shops=200, max_pages=15
-                    )
-            except Exception as exc:
-                st.error(f"一覧ページを取得できませんでした: {exc}")
-            else:
-                progress_bar = st.progress(0.0, text="各店舗ページを確認しています…")
-                results = fetch_shop_trial_pays(
-                    shops,
-                    progress=lambda done, n: progress_bar.progress(
-                        done / n, text=f"各店舗ページを確認しています… {done}/{n}件"
-                    ),
-                )
-                progress_bar.empty()
-                st.session_state["listing"] = {
-                    "shops": sort_by_trial_pay(results),
-                    "total": total,
-                    "region": region,
-                }
+        try:
+            with st.spinner(
+                "各店舗ページを確認しています…"
+                "（キャッシュがあればすぐ表示されます）"
+            ):
+                st.session_state["listing"] = load_region(region)
+        except Exception as exc:
+            st.error(f"取得できませんでした: {exc}")
 
     if st.session_state.get("listing"):
         saved = st.session_state["listing"]
-        render_listing(saved["shops"], saved["total"])
+        render_listing(saved["shops"], saved["total"], saved["fetched_at"])
 
 
 if __name__ == "__main__":
