@@ -18,6 +18,7 @@ from core import (
     Conditions,
     FetchError,
     answer_question,
+    extract_shop_name,
     extract_with_groq,
     extract_with_regex,
     fetch_page_text,
@@ -62,16 +63,23 @@ def back_range(back_min: int | None, back_max: int | None) -> str:
 def run_extraction(text: str) -> tuple[Conditions, str]:
     sliced = slice_relevant_text(text)
     api_key = get_api_key()
+    cond: Conditions | None = None
     if api_key:
         try:
-            return extract_with_groq(api_key, get_model(), sliced), sliced
+            cond = extract_with_groq(api_key, get_model(), sliced)
         except Exception as exc:  # fall back to deterministic extraction
             st.warning(f"Groq抽出に失敗したため簡易抽出に切り替えました: {exc}")
-    return extract_with_regex(text), sliced
+    if cond is None:
+        cond = extract_with_regex(text)
+    # 店名は切り取り後のテキストに残らないことがあるため、全文から決定的に取る
+    if not cond.shop_name:
+        cond.shop_name = extract_shop_name(text)
+    return cond, sliced
 
 
 def render_conditions(cond: Conditions) -> None:
     st.subheader("抽出された条件")
+    st.write(f"- 店名: {cond.shop_name or '未記載'}")
     if cond.courses:
         for c in cond.courses:
             st.write(

@@ -5,6 +5,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import core
 from core import (
+    extract_shop_name,
     extract_with_groq,
     extract_with_regex,
     html_to_text,
@@ -103,6 +104,17 @@ def test_groq_daily_pay_examples_not_taken_as_course_backs(monkeypatch):
     assert cond.courses == []
     assert cond.trial_daily_pay == 130000
     assert any("コース" in q for q in cond.missing_questions)
+
+
+def test_extract_shop_name():
+    # 店舗情報の「店名」行を優先する
+    assert extract_shop_name("店 名 | エレガンス学院\n住 所 | 川崎市") == "エレガンス学院"
+    assert extract_shop_name("店名\nHAPPY BRIDGE\n勤務時間 6:00～24:00") == "HAPPY BRIDGE"
+    # 店名行が無ければページタイトルから取る
+    title = "エレガンス学院（エレガンスガクイン）［川崎 ソープ］｜風俗求人【バニラ】で高収入バイト"
+    assert extract_shop_name(title + "\n給与情報") == "エレガンス学院"
+    # 取れなければ空文字（推測で埋めない）
+    assert extract_shop_name("給与情報\n日給60,000円") == ""
 
 
 def test_html_to_text_keeps_table_row_together():

@@ -147,6 +147,7 @@ class CourseBack:
 
 @dataclass
 class Conditions:
+    shop_name: str = ""
     courses: list[CourseBack] = field(default_factory=list)
     clients_per_day_min: int | None = None
     clients_per_day_max: int | None = None
@@ -163,6 +164,7 @@ class Conditions:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "shop_name": self.shop_name,
             "courses": [vars(c) for c in self.courses],
             "clients_per_day": [self.clients_per_day_min, self.clients_per_day_max],
             "avg_minutes": self.avg_minutes,
@@ -181,9 +183,34 @@ def _yen(s: str) -> int:
     return int(s.replace(",", "").replace("，", ""))
 
 
+def extract_shop_name(text: str) -> str:
+    """店名を決定的に取り出す。店舗情報の「店名」行を優先し、
+    無ければページタイトル（先頭行）の店名部分を使う。取れなければ空文字。"""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for i, line in enumerate(lines):
+        m = re.match(r"店\s*名\s*[|：:]\s*(.+)", line)
+        if m:
+            candidate = m.group(1).split("|")[0].strip()
+        elif re.fullmatch(r"店\s*名", line) and i + 1 < len(lines):
+            candidate = lines[i + 1].split("|")[0].strip()
+        else:
+            continue
+        if candidate and len(candidate) <= 40:
+            return candidate
+    for line in lines[:5]:
+        if "求人" not in line:
+            continue
+        name = re.split(r"[（(［\[]", line)[0]
+        name = re.split(r"[｜|]", name)[0].strip(" 【】")
+        if name and len(name) <= 40 and "求人" not in name:
+            return name
+    return ""
+
+
 def extract_with_regex(text: str) -> Conditions:
     """Deterministic fallback extraction. Only states what the text states."""
     cond = Conditions(source="regex")
+    cond.shop_name = extract_shop_name(text)
     flat = re.sub(r"\s+", " ", text).replace("〜", "～")
 
     # Course backs: "60分12,000円～17,200円" / "60分バック 最大20,000～25,000円"
