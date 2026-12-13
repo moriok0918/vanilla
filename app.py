@@ -131,10 +131,14 @@ def main() -> None:
     tab_url, tab_text = st.tabs(["URL入力", "本文貼り付け"])
     text: str | None = None
     with tab_url:
-        url = st.text_input(
-            "求人情報のURL", placeholder="https://example.com/job/", key="job_url"
-        )
-        if st.button("条件を抽出", type="primary", disabled=not url):
+        with st.form("url_form", enter_to_submit=False, border=False):
+            url = st.text_input(
+                "求人情報のURL", placeholder="https://example.com/job/", key="job_url"
+            )
+            submitted = st.form_submit_button("条件を抽出", type="primary")
+        if submitted and not url:
+            st.warning("URLを入力してください。")
+        if submitted and url:
             if st.session_state.get("extract_count", 0) >= MAX_EXTRACTIONS_PER_SESSION:
                 st.warning("このセッションの抽出上限に達しました。再読み込みしてください。")
             else:
