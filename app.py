@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import csv
 import io
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import streamlit as st
@@ -28,26 +30,67 @@ REGIONS = {
 }
 
 CACHE_TTL_SECONDS = 12 * 60 * 60  # 12時間
+REFRESH_INTERVAL_SECONDS = 6 * 60 * 60  # バッチ更新は6時間ごと
 JST = timezone(timedelta(hours=9))
 
 
-@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
-def load_region(region: str) -> dict:
-    """地域の全店舗の体験入店の日給を取得する（12時間キャッシュ）。
-
-    キャッシュはサーバー側で全訪問者に共有されるため、2回目以降は
-    店舗ページを取り直さず即座に表示される。
-    """
+def fetch_region_data(region: str) -> dict:
+    """地域の全店舗の体験入店の日給を実際に取得する。"""
     url = REGIONS[region]
     html = fetch_page_html(url)
     shops, total = collect_listing_shops(html, url, max_shops=200, max_pages=15)
     results = fetch_shop_trial_pays(shops)
+    now = datetime.now(JST)
     return {
         "shops": sort_by_trial_pay(results),
         "total": total,
         "region": region,
-        "fetched_at": datetime.now(JST).strftime("%Y-%m-%d %H:%M"),
+        "fetched_at": now.strftime("%Y-%m-%d %H:%M"),
+        "fetched_ts": now.timestamp(),
     }
+
+
+@st.cache_resource
+def get_store() -> dict:
+    """全訪問者で共有するキャッシュ置き場（サーバープロセス内）。"""
+    return {"data": {}, "lock": threading.Lock(), "warmer_started": False}
+
+
+def _warm_loop(store: dict) -> None:
+    """全地域を事前取得し、6時間ごとに更新し続けるバッチスレッド。"""
+    while True:
+        for region in REGIONS:
+            try:
+                data = fetch_region_data(region)
+            except Exception:
+                continue  # 失敗した地域は次回に回す
+            with store["lock"]:
+                store["data"][region] = data
+        time.sleep(REFRESH_INTERVAL_SECONDS)
+
+
+def ensure_warmer() -> dict:
+    store = get_store()
+    with store["lock"]:
+        if not store["warmer_started"]:
+            store["warmer_started"] = True
+            threading.Thread(
+                target=_warm_loop, args=(store,), daemon=True
+            ).start()
+    return store
+
+
+def load_region(region: str) -> dict:
+    """キャッシュが新しければそれを返し、無ければ取得して保存する。"""
+    store = ensure_warmer()
+    with store["lock"]:
+        cached = store["data"].get(region)
+    if cached and time.time() - cached["fetched_ts"] < CACHE_TTL_SECONDS:
+        return cached
+    data = fetch_region_data(region)
+    with store["lock"]:
+        store["data"][region] = data
+    return data
 
 
 def yen(value: int) -> str:
@@ -117,6 +160,7 @@ def render_listing(
 
 def main() -> None:
     st.set_page_config(page_title="体験入店の日給確認", page_icon="🧮")
+    ensure_warmer()  # 全地域の事前取得バッチを開始（初回のみ）
     st.title("体験入店の日給確認")
     st.caption(
         "地域を選んで「確認する」を押すと、その地域のソープ求人の全店舗について、"
