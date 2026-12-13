@@ -202,7 +202,9 @@ def test_fetch_shop_trial_pays():
     shops = parse_shop_links(LISTING_HTML, "https://kanto.qzin.jp/area_3050/biz_1/")
     results = fetch_shop_trial_pays(shops, fetch=lambda url: pages[url])
     assert results[0]["trial_daily_pay"] == 130000
+    assert results[0]["evidence"] == "体入給与 日給130,000円"
     assert results[1]["trial_daily_pay"] is None
+    assert results[1]["evidence"] == ""
 
 
 def _listing_page(names, total_text=""):

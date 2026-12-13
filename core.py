@@ -203,8 +203,11 @@ def parse_shop_links(html: str, base_url: str, limit: int = 20) -> list[dict]:
     return shops
 
 
-def extract_trial_pay(text: str) -> int | None:
-    """体験入店の日給を決定的に取り出す。無ければ None（推測しない）。"""
+def extract_trial_pay_with_evidence(text: str) -> tuple[int | None, str]:
+    """体験入店の日給と、その根拠となった記載を取り出す。
+
+    無ければ (None, "")。推測で埋めない。
+    """
     flat = re.sub(r"\s+", " ", text)
     for pattern in (
         r"体入給与[^0-9]{0,10}日給\s*([\d,]+)\s*円",
@@ -213,15 +216,19 @@ def extract_trial_pay(text: str) -> int | None:
     ):
         m = re.search(pattern, flat)
         if m:
-            return _yen(m.group(1))
+            return _yen(m.group(1)), m.group(0)
     for pattern in (
         r"体験入店保証額[^0-9]{0,8}([\d.]+)\s*万円",
         r"体入保証[^0-9]{0,8}([\d.]+)\s*万円",
     ):
         m = re.search(pattern, flat)
         if m:
-            return int(float(m.group(1)) * 10_000)
-    return None
+            return int(float(m.group(1)) * 10_000), m.group(0)
+    return None, ""
+
+
+def extract_trial_pay(text: str) -> int | None:
+    return extract_trial_pay_with_evidence(text)[0]
 
 
 def parse_listing_total(html: str) -> int | None:
@@ -339,14 +346,16 @@ def fetch_shop_trial_pays(
         if progress:
             progress(i, len(shops))
         entry = {"name": shop["name"], "url": shop["url"],
-                 "trial_daily_pay": None, "error": ""}
+                 "trial_daily_pay": None, "evidence": "", "error": ""}
         try:
             text = fetch(shop["url"])
         except Exception as exc:
             entry["error"] = str(exc)
         else:
             entry["name"] = extract_shop_name(text) or shop["name"]
-            entry["trial_daily_pay"] = extract_trial_pay(text)
+            pay, evidence = extract_trial_pay_with_evidence(text)
+            entry["trial_daily_pay"] = pay
+            entry["evidence"] = evidence
         results.append(entry)
     return results
 

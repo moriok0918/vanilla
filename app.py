@@ -9,6 +9,8 @@ APIキーは Streamlit Secrets の GROQ_API_KEY、または環境変数から読
 
 from __future__ import annotations
 
+import csv
+import io
 import os
 
 import streamlit as st
@@ -155,9 +157,29 @@ def render_qa(cond: Conditions, sliced: str) -> None:
 def render_listing(shops: list[dict], total: int | None = None) -> None:
     st.subheader("店舗一覧（体験入店の日給）")
     count = f"全{total}件中{len(shops)}件" if total else f"{len(shops)}件"
+    found = sum(1 for s in shops if s["trial_daily_pay"])
+    missing = sum(1 for s in shops if not s["trial_daily_pay"] and not s["error"])
+    failed = sum(1 for s in shops if s["error"])
     st.caption(
         f"一覧の掲載店舗{count}について、各店舗ページから体験入店の日給を抽出し、"
-        "高い順に並べました。未記載の店舗は推測で埋めていません。"
+        f"高い順に並べました（金額あり{found}件／未記載{missing}件／"
+        f"取得失敗{failed}件）。未記載の店舗は推測で埋めていません。"
+    )
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["店名", "体験入店の日給", "根拠の記載", "店舗ページURL"])
+    for shop in shops:
+        writer.writerow([
+            shop["name"],
+            shop["trial_daily_pay"] or ("取得失敗" if shop["error"] else "未記載"),
+            shop.get("evidence", ""),
+            shop["url"],
+        ])
+    st.download_button(
+        "CSVをダウンロード（検証用）",
+        data=buffer.getvalue().encode("utf-8-sig"),
+        file_name="trial_pay_listing.csv",
+        mime="text/csv",
     )
     for shop in shops:
         if shop["error"]:
@@ -166,7 +188,8 @@ def render_listing(shops: list[dict], total: int | None = None) -> None:
             pay = yen(shop["trial_daily_pay"])
         else:
             pay = "未記載"
-        st.write(f"- [{shop['name']}]({shop['url']}): {pay}")
+        evidence = f"（根拠: {shop['evidence']}）" if shop.get("evidence") else ""
+        st.write(f"- [{shop['name']}]({shop['url']}): {pay}{evidence}")
 
 
 def main() -> None:
