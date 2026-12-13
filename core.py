@@ -16,6 +16,7 @@ import ipaddress
 import json
 import re
 import socket
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -361,13 +362,10 @@ def collect_listing_shops(
 
 
 def fetch_shop_trial_pays(
-    shops: list[dict], fetch=fetch_page_text, progress=None
+    shops: list[dict], fetch=fetch_page_text, progress=None, workers: int = 5
 ) -> list[dict]:
-    """各店舗ページを取得し、店名と体験入店の日給を集める。"""
-    results: list[dict] = []
-    for i, shop in enumerate(shops):
-        if progress:
-            progress(i, len(shops))
+    """各店舗ページを取得し、店名と体験入店の日給を集める（並行取得）。"""
+    def one(shop: dict) -> dict:
         entry = {"name": shop["name"], "url": shop["url"],
                  "trial_daily_pay": None, "evidence": "", "error": ""}
         try:
@@ -379,7 +377,17 @@ def fetch_shop_trial_pays(
             pay, evidence = extract_trial_pay_with_evidence(text)
             entry["trial_daily_pay"] = pay
             entry["evidence"] = evidence
-        results.append(entry)
+        return entry
+
+    results: list[dict] = [None] * len(shops)  # type: ignore[list-item]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(one, shop): i for i, shop in enumerate(shops)}
+        done = 0
+        for future in as_completed(futures):
+            results[futures[future]] = future.result()
+            done += 1
+            if progress:
+                progress(done, len(shops))
     return results
 
 
