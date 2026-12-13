@@ -5,10 +5,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import core
 from core import (
+    Conditions,
     extract_shop_name,
     extract_with_groq,
     extract_with_regex,
+    fill_missing_from_regex,
     html_to_text,
+    normalize_work_hours,
     simulate,
     slice_relevant_text,
 )
@@ -115,6 +118,40 @@ def test_extract_shop_name():
     assert extract_shop_name(title + "\n給与情報") == "エレガンス学院"
     # 取れなければ空文字（推測で埋めない）
     assert extract_shop_name("給与情報\n日給60,000円") == ""
+
+
+def test_normalize_work_hours():
+    raw = (
+        "12時間ぐらいです！;1日12時間～;12時間くらい;"
+        "1日10時間くらいです！;1日10時間くらい;14時間勤務で 16万円以上"
+    )
+    assert normalize_work_hours(raw) == ["1日約12時間", "1日約10時間"]
+    # 週の条件が違うものはまとめない
+    assert normalize_work_hours("週2日 1日8時間ぐらい;週3日 1日8時間") == [
+        "週2日 1日8時間ぐらい",
+        "週3日 1日8時間",
+    ]
+
+
+def test_fill_missing_from_regex():
+    # LLMが平均接客時間と100分コースを落とし、勤務時間に実績例を混ぜたケース
+    cond = Conditions(source="groq")
+    cond.work_hours_text = "12時間ぐらいです！;1日10時間くらい"
+    text = (
+        "1日の接客数 5〜8人\n1回の平均接客時間 70分\n"
+        "130 分 | 46,000 円 | 26,000 円 （56％）\n"
+        "100 分 | 38,000 円 | 23,000 円 （60％）\n"
+        "70 分 | 29,000 円 | 17,000 円 （58％）\n"
+        "勤務時間 | 7:00～24:00の間で好きな時間でOK！"
+    )
+    cond = fill_missing_from_regex(cond, text)
+    assert cond.avg_minutes == 70
+    assert (cond.clients_per_day_min, cond.clients_per_day_max) == (5, 8)
+    assert [(c.minutes, c.back_min) for c in cond.courses] == [
+        (70, 17000), (100, 23000), (130, 26000),
+    ]
+    # 店舗情報の公式表記を優先する
+    assert cond.work_hours_text == "7:00～24:00の間で好きな時間でOK"
 
 
 def test_html_to_text_keeps_table_row_together():

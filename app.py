@@ -18,8 +18,8 @@ from core import (
     Conditions,
     FetchError,
     answer_question,
-    extract_shop_name,
     extract_with_groq,
+    fill_missing_from_regex,
     extract_with_regex,
     fetch_page_text,
     slice_relevant_text,
@@ -71,9 +71,8 @@ def run_extraction(text: str) -> tuple[Conditions, str]:
             st.warning(f"Groq抽出に失敗したため簡易抽出に切り替えました: {exc}")
     if cond is None:
         cond = extract_with_regex(text)
-    # 店名は切り取り後のテキストに残らないことがあるため、全文から決定的に取る
-    if not cond.shop_name:
-        cond.shop_name = extract_shop_name(text)
+    # LLMが落とした定型項目（店名・平均接客時間など）を全文から決定的に補う
+    cond = fill_missing_from_regex(cond, text)
     return cond, sliced
 
 
@@ -87,15 +86,20 @@ def render_conditions(cond: Conditions) -> None:
     else:
         st.write("- コース別バック: 未記載")
     if cond.clients_per_day_min or cond.clients_per_day_max:
-        st.write(
-            f"- 1日の接客数（求人表記）: {cond.clients_per_day_min}〜"
-            f"{cond.clients_per_day_max}人 / 平均{cond.avg_minutes}分"
-        )
+        low = cond.clients_per_day_min
+        high = cond.clients_per_day_max
+        if low and high:
+            clients = f"{low}〜{high}人"
+        elif high:
+            clients = f"〜{high}人"
+        else:
+            clients = f"{low}人〜"
+        avg = f" / 平均{cond.avg_minutes}分" if cond.avg_minutes else ""
+        st.write(f"- 1日の接客数（求人表記）: {clients}{avg}")
     st.write(f"- 体験入店の日給: {yen(cond.trial_daily_pay)}")
     if cond.dekasegi_guarantee:
-        st.write(
-            f"- 出稼ぎ保証: {cond.dekasegi_hours}時間勤務で{yen(cond.dekasegi_guarantee)}"
-        )
+        hours = f"{cond.dekasegi_hours}時間勤務で" if cond.dekasegi_hours else ""
+        st.write(f"- 出稼ぎ保証: {hours}{yen(cond.dekasegi_guarantee)}")
     st.write(f"- 通常在籍時の保証額: {yen(cond.regular_guarantee)}")
     st.write(f"- 雑費など1日に引かれる金額: {yen(cond.daily_deduction)}")
     if cond.work_hours_text:

@@ -207,6 +207,41 @@ def extract_shop_name(text: str) -> str:
     return ""
 
 
+def normalize_work_hours(text: str) -> list[str]:
+    """勤務時間の表記リストを整理する。
+
+    給与例（金額を含むもの）を除き、「12時間ぐらいです！」「1日12時間～」
+    「12時間くらい」のような同内容の言い換えを1件にまとめる。
+    """
+    result: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[;；\n]", text):
+        cleaned = part.strip().rstrip("！!♪。")
+        cleaned = re.sub(r"です$", "", cleaned).strip()
+        if not cleaned or "円" in cleaned:
+            continue
+        m = re.fullmatch(
+            r"(?:1日)?\s*(約)?(\d+(?:\.\d+)?)時間(ぐらい|くらい|程度|～|~|以上|以内)?",
+            cleaned,
+        )
+        if m:
+            hours = m.group(2)
+            key = f"duration:{hours}"
+            if key in seen:
+                continue
+            seen.add(key)
+            vague = bool(m.group(1)) or m.group(3) in ("ぐらい", "くらい", "程度")
+            suffix = "以上" if m.group(3) in ("～", "~", "以上") and not vague else ""
+            result.append(f"1日{'約' if vague else ''}{hours}時間{suffix}")
+            continue
+        key = re.sub(r"[\s　]|ぐらい|くらい|約", "", cleaned)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned)
+    return result
+
+
 def extract_with_regex(text: str) -> Conditions:
     """Deterministic fallback extraction. Only states what the text states."""
     cond = Conditions(source="regex")
@@ -229,6 +264,22 @@ def extract_with_regex(text: str) -> Conditions:
             back_max=_yen(m.group(3)),
             evidence=m.group(0)[:80],
         ))
+    # コース別バック表: "130 分 | 46,000 円 | 26,000 円 （56％）"
+    # （接客時間 | 客の料金 | バック額 の3列。2列の料金表とは区別する）
+    for m in re.finditer(
+        r"(\d{2,3})\s*分\s*\|\s*[\d,]+\s*円\s*\|\s*([\d,]+)\s*円",
+        flat,
+    ):
+        minutes = int(m.group(1))
+        if minutes in seen_minutes or not (30 <= minutes <= 300):
+            continue
+        seen_minutes.add(minutes)
+        cond.courses.append(CourseBack(
+            minutes=minutes,
+            back_min=_yen(m.group(2)),
+            back_max=_yen(m.group(2)),
+            evidence=m.group(0)[:80],
+        ))
     cond.courses.sort(key=lambda c: c.minutes)
 
     m = re.search(r"接客数[^0-9]{0,6}(\d+)\s*[～~\-−]\s*(\d+)\s*人", flat)
@@ -249,12 +300,49 @@ def extract_with_regex(text: str) -> Conditions:
         cond.dekasegi_hours = int(m.group(1))
         cond.dekasegi_guarantee = _yen(m.group(2))
 
-    m = re.search(r"勤務時間[^。\n]{0,30}?(\d{1,2}:\d{2}\s*[～~\-−]\s*\d{1,2}:\d{2})", flat)
-    if m:
-        cond.work_hours_text = m.group(1)
+    # 店舗情報の「勤務時間」行を公式表記として優先する
+    for line in text.splitlines():
+        m = re.match(r"\s*勤務時間\s*[|：:]\s*(.+)", line)
+        if m:
+            cond.work_hours_text = ";".join(normalize_work_hours(m.group(1)))
+            break
+    if not cond.work_hours_text:
+        m = re.search(
+            r"勤務時間[^。\n]{0,30}?(\d{1,2}:\d{2}\s*[～~\-−]\s*\d{1,2}:\d{2})", flat
+        )
+        if m:
+            cond.work_hours_text = m.group(1)
 
     _fill_missing_questions(cond)
     _check_contradictions(cond)
+    return cond
+
+
+def fill_missing_from_regex(cond: Conditions, text: str) -> Conditions:
+    """LLM抽出で欠けた項目を、決定的な正規表現抽出で補う。
+
+    平均接客時間のような定型表記はLLMが落とすことがあるため、
+    書かれているのに null になっている項目だけを補完する。
+    勤務時間は店舗情報の公式表記が取れればそちらを優先する。
+    """
+    fallback = extract_with_regex(text)
+    if not cond.shop_name:
+        cond.shop_name = fallback.shop_name
+    known_minutes = {c.minutes for c in cond.courses}
+    for course in fallback.courses:
+        if course.minutes not in known_minutes:
+            cond.courses.append(course)
+    cond.courses.sort(key=lambda c: c.minutes)
+    for attr in (
+        "clients_per_day_min", "clients_per_day_max", "avg_minutes",
+        "trial_daily_pay", "dekasegi_guarantee", "dekasegi_hours",
+    ):
+        if getattr(cond, attr) is None:
+            setattr(cond, attr, getattr(fallback, attr))
+    if fallback.work_hours_text:
+        cond.work_hours_text = fallback.work_hours_text
+    elif cond.work_hours_text:
+        cond.work_hours_text = ";".join(normalize_work_hours(cond.work_hours_text))
     return cond
 
 
@@ -309,6 +397,9 @@ courses は「1回の接客コース時間（分）」に対する「1本あた�
 「○分」とバック額が同じ記載に明記されている場合だけ courses に入れ、
 evidence にはその記載をそのまま引用してください。
 コース別バックの記載がなければ courses は空配列にしてください。
+work_hours_text には店舗情報の勤務時間・シフト条件だけを入れてください。
+女の子の勤務実績例、給与例、初日の勤務時間は入れないでください。
+重複する表記は除き、セミコロン区切りにしてください。
 数字同士が矛盾する場合は contradictions に日本語で書いてください。
 
 JSON形式:
@@ -438,7 +529,9 @@ def extract_with_groq(api_key: str, model: str, sliced_text: str) -> Conditions:
     cond.dekasegi_hours = data.get("dekasegi_hours")
     cond.regular_guarantee = data.get("regular_guarantee")
     cond.daily_deduction = data.get("daily_deduction")
-    cond.work_hours_text = str(data.get("work_hours_text") or "")
+    cond.work_hours_text = ";".join(
+        normalize_work_hours(str(data.get("work_hours_text") or ""))
+    )
     cond.contradictions = [str(x) for x in (data.get("contradictions") or [])]
     cond.missing_questions = [str(x) for x in (data.get("missing_questions") or [])]
     if not cond.missing_questions:
