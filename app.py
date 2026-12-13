@@ -18,6 +18,7 @@ from core import (
     Conditions,
     FetchError,
     answer_question,
+    collect_listing_shops,
     extract_with_groq,
     fill_missing_from_regex,
     extract_with_regex,
@@ -26,6 +27,7 @@ from core import (
     html_to_text,
     parse_shop_links,
     slice_relevant_text,
+    sort_by_trial_pay,
 )
 
 MAX_EXTRACTIONS_PER_SESSION = 10
@@ -150,11 +152,12 @@ def render_qa(cond: Conditions, sliced: str) -> None:
     history.append({"role": "assistant", "content": answer})
 
 
-def render_listing(shops: list[dict]) -> None:
+def render_listing(shops: list[dict], total: int | None = None) -> None:
     st.subheader("店舗一覧（体験入店の日給）")
+    count = f"全{total}件中{len(shops)}件" if total else f"{len(shops)}件"
     st.caption(
-        f"一覧ページの掲載店舗{len(shops)}件について、各店舗ページから"
-        "体験入店の日給を抽出しました。未記載の店舗は推測で埋めていません。"
+        f"一覧の掲載店舗{count}について、各店舗ページから体験入店の日給を抽出し、"
+        "高い順に並べました。未記載の店舗は推測で埋めていません。"
     )
     for shop in shops:
         if shop["error"]:
@@ -183,7 +186,7 @@ def main() -> None:
     )
 
     text: str | None = None
-    listing_shops: list[dict] | None = None
+    listing: dict | None = None
     with st.form("url_form", enter_to_submit=False, border=False):
         url = st.text_input(
             "求人情報のURL", placeholder="https://example.com/job/", key="job_url"
@@ -201,18 +204,26 @@ def main() -> None:
             try:
                 with st.spinner("求人ページを取得しています…"):
                     html = fetch_page_html(url)
-                shops = parse_shop_links(html, url)
-                if len(shops) >= 3:
-                    # エリア一覧ページ: 各店舗ページから体入日給を集める
-                    with st.spinner(f"掲載店舗{len(shops)}件を確認しています…"):
-                        listing_shops = fetch_shop_trial_pays(shops)
+                if len(parse_shop_links(html, url)) >= 3:
+                    # エリア一覧ページ: 全ページの店舗を集め、体入日給の高い順に
+                    with st.spinner("一覧の全ページから店舗を集めています…"):
+                        shops, total = collect_listing_shops(html, url)
+                    progress_bar = st.progress(0.0, text="各店舗ページを確認しています…")
+                    results = fetch_shop_trial_pays(
+                        shops,
+                        progress=lambda i, n: progress_bar.progress(
+                            i / n, text=f"各店舗ページを確認しています… {i}/{n}件"
+                        ),
+                    )
+                    progress_bar.empty()
+                    listing = {"shops": sort_by_trial_pay(results), "total": total}
                 else:
                     text = html_to_text(html)
             except FetchError as exc:
                 st.error(str(exc))
 
-    if listing_shops is not None:
-        st.session_state["listing_shops"] = listing_shops
+    if listing is not None:
+        st.session_state["listing"] = listing
         st.session_state.pop("conditions", None)
     if text:
         with st.spinner("条件を抽出しています…"):
@@ -221,10 +232,11 @@ def main() -> None:
         st.session_state["sliced"] = sliced
         st.session_state["qa_history"] = []
         st.session_state["qa_count"] = 0
-        st.session_state.pop("listing_shops", None)
+        st.session_state.pop("listing", None)
 
-    if st.session_state.get("listing_shops"):
-        render_listing(st.session_state["listing_shops"])
+    if st.session_state.get("listing"):
+        saved = st.session_state["listing"]
+        render_listing(saved["shops"], saved["total"])
     cond: Conditions | None = st.session_state.get("conditions")
     if cond:
         render_conditions(cond)

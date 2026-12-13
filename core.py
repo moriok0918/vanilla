@@ -224,10 +224,120 @@ def extract_trial_pay(text: str) -> int | None:
     return None
 
 
-def fetch_shop_trial_pays(shops: list[dict], fetch=fetch_page_text) -> list[dict]:
+def parse_listing_total(html: str) -> int | None:
+    """一覧ページの「71件中1～20件目」から総件数を取り出す。"""
+    m = re.search(r"(\d+)\s*件中", html_to_text(html))
+    return int(m.group(1)) if m else None
+
+
+def parse_pagination_urls(html: str, base_url: str) -> list[str]:
+    """一覧ページ内のページネーションリンク（数字・次へ・page=）を取り出す。"""
+    soup = BeautifulSoup(html, "html.parser")
+    base = urlparse(base_url)
+    urls: list[str] = []
+    for anchor in soup.find_all("a", href=True):
+        url = urljoin(base_url, anchor["href"])
+        parsed = urlparse(url)
+        if parsed.hostname != base.hostname or url == base_url:
+            continue
+        label = anchor.get_text(" ", strip=True)
+        is_page_link = (
+            label.isdigit()
+            or label in ("次へ", "›", "»", ">")
+            or "page" in parsed.query
+            or "page" in parsed.path
+        )
+        if not is_page_link:
+            continue
+        if not (parsed.path.startswith(base.path) or "page" in parsed.query):
+            continue
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def collect_listing_shops(
+    first_html: str,
+    base_url: str,
+    fetch_html=fetch_page_html,
+    max_shops: int = 100,
+    max_pages: int = 10,
+) -> tuple[list[dict], int | None]:
+    """一覧の全ページをたどって掲載店舗を集める（総件数まで、最大100件）。"""
+    total = parse_listing_total(first_html)
+    target = min(total or max_shops, max_shops)
+    shops: list[dict] = []
+    seen: set[str] = set()
+
+    def add(page_html: str, page_url: str) -> int:
+        added = 0
+        for shop in parse_shop_links(page_html, page_url, limit=max_shops):
+            if shop["url"] not in seen and len(shops) < target:
+                seen.add(shop["url"])
+                shops.append(shop)
+                added += 1
+        return added
+
+    add(first_html, base_url)
+    visited = {base_url}
+    queue = parse_pagination_urls(first_html, base_url)
+    pages = 1
+    while queue and len(shops) < target and pages < max_pages:
+        page_url = queue.pop(0)
+        if page_url in visited:
+            continue
+        visited.add(page_url)
+        try:
+            page_html = fetch_html(page_url)
+        except Exception:
+            continue
+        pages += 1
+        add(page_html, page_url)
+        for next_url in parse_pagination_urls(page_html, page_url):
+            if next_url not in visited and next_url not in queue:
+                queue.append(next_url)
+
+    # ページネーションリンクが取れない場合は、よくあるURL形式を試す。
+    # 新しい店舗が増えた形式だけを採用し、増えなければ打ち切る。
+    if len(shops) < target:
+        sep = "&" if "?" in base_url else "?"
+        templates = [
+            lambda n: f"{base_url}{sep}page={n}",
+            lambda n: f"{base_url.rstrip('/')}/page_{n}/",
+            lambda n: f"{base_url}{sep}p={n}",
+        ]
+        working = None
+        for n in range(2, max_pages + 1):
+            if len(shops) >= target:
+                break
+            candidates = [working] if working else templates
+            progressed = False
+            for template in candidates:
+                page_url = template(n)
+                if page_url in visited:
+                    continue
+                visited.add(page_url)
+                try:
+                    page_html = fetch_html(page_url)
+                except Exception:
+                    continue
+                if add(page_html, page_url):
+                    working = template
+                    progressed = True
+                    break
+            if not progressed:
+                break
+    return shops, total
+
+
+def fetch_shop_trial_pays(
+    shops: list[dict], fetch=fetch_page_text, progress=None
+) -> list[dict]:
     """各店舗ページを取得し、店名と体験入店の日給を集める。"""
     results: list[dict] = []
-    for shop in shops:
+    for i, shop in enumerate(shops):
+        if progress:
+            progress(i, len(shops))
         entry = {"name": shop["name"], "url": shop["url"],
                  "trial_daily_pay": None, "error": ""}
         try:
@@ -239,6 +349,17 @@ def fetch_shop_trial_pays(shops: list[dict], fetch=fetch_page_text) -> list[dict
             entry["trial_daily_pay"] = extract_trial_pay(text)
         results.append(entry)
     return results
+
+
+def sort_by_trial_pay(shops: list[dict]) -> list[dict]:
+    """体験入店の日給が高い順。未記載はその次、取得失敗は最後。"""
+    def key(shop: dict):
+        pay = shop.get("trial_daily_pay")
+        if pay:
+            return (0, -pay)
+        return (2, 0) if shop.get("error") else (1, 0)
+
+    return sorted(shops, key=key)
 
 
 # --------------------------------------------------------------------------

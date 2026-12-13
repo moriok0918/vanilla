@@ -6,6 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import core
 from core import (
     Conditions,
+    collect_listing_shops,
     extract_shop_name,
     extract_with_groq,
     extract_with_regex,
@@ -16,6 +17,7 @@ from core import (
     normalize_work_hours,
     parse_shop_links,
     simulate,
+    sort_by_trial_pay,
     slice_relevant_text,
 )
 
@@ -201,6 +203,52 @@ def test_fetch_shop_trial_pays():
     results = fetch_shop_trial_pays(shops, fetch=lambda url: pages[url])
     assert results[0]["trial_daily_pay"] == 130000
     assert results[1]["trial_daily_pay"] is None
+
+
+def _listing_page(names, total_text=""):
+    blocks = "".join(
+        f'<div><h3><a href="/{slug}/">{name}</a></h3>'
+        f"<p>こだわり一覧</p><table><tr><td>給与</td><td>日給1円</td></tr></table></div>"
+        for slug, name in names
+    )
+    return f"<html><body>{total_text}{blocks}</body></html>"
+
+
+def test_collect_listing_shops_follows_pagination():
+    base = "https://kanto.qzin.jp/area_3050/biz_1/"
+    page1 = _listing_page(
+        [("shop1", "店1"), ("shop2", "店2")], "5件中1～2件目"
+    ).replace("</body>", '<a href="?page=2">2</a><a href="?page=3">3</a></body>')
+    pages = {
+        base + "?page=2": _listing_page([("shop3", "店3"), ("shop4", "店4")]),
+        base + "?page=3": _listing_page([("shop5", "店5"), ("shop1", "店1")]),
+    }
+    shops, total = collect_listing_shops(page1, base, fetch_html=lambda u: pages[u])
+    assert total == 5
+    assert [s["name"] for s in shops] == ["店1", "店2", "店3", "店4", "店5"]
+
+
+def test_collect_listing_shops_url_pattern_fallback():
+    base = "https://kanto.qzin.jp/area_3050/biz_1/"
+    page1 = _listing_page([("shop1", "店1")], "3件中1～1件目")
+    pages = {
+        base + "?page=2": _listing_page([("shop2", "店2")]),
+        base + "?page=3": _listing_page([("shop3", "店3")]),
+    }
+    shops, total = collect_listing_shops(page1, base, fetch_html=lambda u: pages[u])
+    assert [s["name"] for s in shops] == ["店1", "店2", "店3"]
+
+
+def test_sort_by_trial_pay():
+    shops = [
+        {"name": "未記載", "trial_daily_pay": None, "error": ""},
+        {"name": "安い", "trial_daily_pay": 50000, "error": ""},
+        {"name": "失敗", "trial_daily_pay": None, "error": "boom"},
+        {"name": "高い", "trial_daily_pay": 150000, "error": ""},
+    ]
+    assert [s["name"] for s in sort_by_trial_pay(shops)] == [
+        "高い", "安い", "未記載", "失敗",
+    ]
 
 
 def test_html_to_text_keeps_table_row_together():
