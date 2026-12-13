@@ -80,7 +80,17 @@ def render_conditions(cond: Conditions) -> None:
     st.write(f"- 通常在籍時の保証額: {yen(cond.regular_guarantee)}")
     st.write(f"- 雑費など1日に引かれる金額: {yen(cond.daily_deduction)}")
     if cond.work_hours_text:
-        st.write(f"- 勤務時間（求人表記）: {cond.work_hours_text}")
+        parts = list(dict.fromkeys(
+            p.strip()
+            for p in cond.work_hours_text.replace("；", ";").split(";")
+            if p.strip()
+        ))
+        if len(parts) <= 1:
+            st.write(f"- 勤務時間（求人表記）: {cond.work_hours_text}")
+        else:
+            st.write("- 勤務時間（求人表記）:")
+            for part in parts:
+                st.write(f"    - {part}")
     for warning in cond.contradictions:
         st.warning(warning)
 
