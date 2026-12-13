@@ -185,6 +185,8 @@ def render_listing(shops: list[dict], total: int | None = None) -> None:
         rows,
         hide_index=True,
         use_container_width=True,
+        # 全行が入る高さにして、テーブル内のスクロールを無くす
+        height=38 + 35 * len(rows),
         column_config={
             "店舗ページ": st.column_config.LinkColumn(
                 "店舗ページ", display_text="開く"
