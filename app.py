@@ -1,6 +1,6 @@
 """ソープ求人 日給シミュレータ (Streamlit + Groq)
 
-URLを入力すると求人条件を抽出し、日給シミュレーション結果と
+URLを入力すると求人条件を抽出し、
 その求人内容に基づく質問応答を出力する。
 
 APIキーは Streamlit Secrets の GROQ_API_KEY、または環境変数から読む。
@@ -21,7 +21,6 @@ from core import (
     extract_with_groq,
     extract_with_regex,
     fetch_page_text,
-    simulate,
     slice_relevant_text,
 )
 
@@ -86,52 +85,6 @@ def render_conditions(cond: Conditions) -> None:
         st.warning(warning)
 
 
-def render_simulator(cond: Conditions) -> None:
-    st.subheader("日給シミュレーション結果")
-    if not cond.courses:
-        st.info("コース別バックが未記載のため試算できません。下の確認質問を店に聞いてください。")
-        return
-    labels = [f"{c.minutes}分コース" for c in cond.courses]
-    idx = st.selectbox("コース", range(len(labels)), format_func=lambda i: labels[i])
-    course = cond.courses[idx]
-
-    col1, col2 = st.columns(2)
-    with col1:
-        deduction = st.number_input(
-            "1日に引かれる金額（雑費など・円）",
-            min_value=0,
-            value=int(cond.daily_deduction or 0),
-            step=500,
-            help="未記載の場合は0のままです。実際の手取りはこの分だけ下がります。",
-        )
-    with col2:
-        guarantee = st.number_input(
-            "通常在籍時の保証額（円）",
-            min_value=0,
-            value=int(cond.regular_guarantee or 0),
-            step=1000,
-            help="未記載の場合は0のままです。体入・出稼ぎの保証とは別制度です。",
-        )
-
-    counts = [3, 5, 8]
-    rows = simulate(course, counts, int(deduction), int(guarantee) or None)
-    note = "雑費控除後" if deduction else "雑費控除前（雑費は未記載）"
-    st.write(f"{course.minutes}分コース（{note}）")
-    for row in rows:
-        st.write(f"- {row['count']}本: {row['low']:,}〜{row['high']:,}円")
-    if cond.trial_daily_pay:
-        st.write(f"体験入店: 日給{cond.trial_daily_pay:,}円")
-    if cond.dekasegi_guarantee:
-        st.write(
-            f"出稼ぎ（{cond.dekasegi_hours}時間勤務）: {cond.dekasegi_guarantee:,}円保証"
-        )
-
-    if cond.missing_questions:
-        st.subheader("店に確認すべき質問")
-        for q in cond.missing_questions:
-            st.write(f"- {q}")
-
-
 def render_qa(cond: Conditions, sliced: str) -> None:
     st.subheader("この求人について質問する")
     api_key = get_api_key()
@@ -165,7 +118,7 @@ def main() -> None:
     st.set_page_config(page_title="ソープ求人 日給シミュレータ", page_icon="🧮")
     st.title("ソープ求人 日給シミュレータ")
     st.caption(
-        "求人URLを入力すると、記載条件を抽出して日給を試算し、"
+        "求人URLを入力すると、記載条件を抽出し、"
         "その求人内容に基づいて質問に答えます。未記載の条件は推測で埋めません。"
         "18歳未満の方は利用できません。入力URLと履歴は保存されません。"
     )
@@ -174,7 +127,7 @@ def main() -> None:
     text: str | None = None
     with tab_url:
         url = st.text_input("求人情報のURL", placeholder="https://example.com/job/")
-        if st.button("シミュレーションを作成", type="primary", disabled=not url):
+        if st.button("条件を抽出", type="primary", disabled=not url):
             if st.session_state.get("extract_count", 0) >= MAX_EXTRACTIONS_PER_SESSION:
                 st.warning("このセッションの抽出上限に達しました。再読み込みしてください。")
             else:
@@ -202,7 +155,6 @@ def main() -> None:
     cond: Conditions | None = st.session_state.get("conditions")
     if cond:
         render_conditions(cond)
-        render_simulator(cond)
         render_qa(cond, st.session_state.get("sliced", ""))
 
 
