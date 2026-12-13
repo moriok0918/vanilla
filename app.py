@@ -78,8 +78,7 @@ def run_extraction(text: str) -> tuple[Conditions, str]:
 
 
 def render_conditions(cond: Conditions) -> None:
-    st.subheader("抽出された条件")
-    st.write(f"- 店名: {cond.shop_name or '未記載'}")
+    st.subheader(cond.shop_name or "抽出された条件")
     if cond.courses:
         for c in cond.courses:
             st.write(
