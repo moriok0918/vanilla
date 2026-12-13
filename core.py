@@ -146,12 +146,16 @@ _RESERVED_SLUG_PREFIXES = (
 )
 
 
-def parse_shop_links(html: str, base_url: str, limit: int = 20) -> list[dict]:
+def parse_shop_links(
+    html: str, base_url: str, limit: int = 20, strict: bool = True
+) -> list[dict]:
     """エリア一覧ページから掲載店舗のリンクを取り出す。
 
     一覧ページ自体には体験入店の日給が載っていないため、各店舗ページを
     たどる必要がある。PICK UP広告やエリアPRは、こだわり一覧と給与表を
     持つ通常掲載の枠に入っていないことで除外する。
+    strict=False は総件数に届かない場合の緩和パスで、給与表や
+    「続きを読む」を持つ枠も掲載店舗として拾う。
     """
     soup = BeautifulSoup(html, "html.parser")
     base_host = urlparse(base_url).hostname
@@ -166,7 +170,8 @@ def parse_shop_links(html: str, base_url: str, limit: int = 20) -> list[dict]:
         if len(segments) != 1:
             continue
         slug = segments[0]
-        if slug.startswith(_RESERVED_SLUG_PREFIXES) or "." in slug:
+        reserved = _RESERVED_SLUG_PREFIXES if strict else ("area_", "biz_")
+        if slug.startswith(reserved) or "." in slug:
             continue
         # 通常掲載の枠（こだわり一覧＋給与表）の中のリンクだけを残す
         node = anchor
@@ -185,17 +190,22 @@ def parse_shop_links(html: str, base_url: str, limit: int = 20) -> list[dict]:
             if len(slugs) > 1:
                 break
             text = node.get_text(" ", strip=True)
-            if len(text) > 3000:
-                break
-            if "こだわり一覧" in text and "給与" in text:
+            if strict:
+                matched = "こだわり一覧" in text and "給与" in text
+            else:
+                matched = any(
+                    k in text for k in ("こだわり一覧", "給与", "勤務地", "続きを読む")
+                )
+            if matched:
                 in_listing = True
                 break
         if not in_listing:
             continue
         name = anchor.get_text(" ", strip=True)
-        if not name:
+        if not name or name in ("続きを読む", "詳細を見る", "詳細"):
             img = anchor.find("img")
-            name = (img.get("alt") or "").strip() if img else ""
+            alt = (img.get("alt") or "").strip() if img else ""
+            name = alt or ("" if name in ("続きを読む", "詳細を見る", "詳細") else name)
         seen_urls.add(url)
         shops.append({"name": name or slug, "url": url})
         if len(shops) >= limit:
@@ -275,10 +285,13 @@ def collect_listing_shops(
     target = min(total or max_shops, max_shops)
     shops: list[dict] = []
     seen: set[str] = set()
+    fetched_pages: list[tuple[str, str]] = [(first_html, base_url)]
 
-    def add(page_html: str, page_url: str) -> int:
+    def add(page_html: str, page_url: str, strict: bool = True) -> int:
         added = 0
-        for shop in parse_shop_links(page_html, page_url, limit=max_shops):
+        for shop in parse_shop_links(
+            page_html, page_url, limit=max_shops, strict=strict
+        ):
             if shop["url"] not in seen and len(shops) < target:
                 seen.add(shop["url"])
                 shops.append(shop)
@@ -299,6 +312,7 @@ def collect_listing_shops(
         except Exception:
             continue
         pages += 1
+        fetched_pages.append((page_html, page_url))
         add(page_html, page_url)
         for next_url in parse_pagination_urls(page_html, page_url):
             if next_url not in visited and next_url not in queue:
@@ -328,12 +342,21 @@ def collect_listing_shops(
                     page_html = fetch_html(page_url)
                 except Exception:
                     continue
+                fetched_pages.append((page_html, page_url))
                 if add(page_html, page_url):
                     working = template
                     progressed = True
                     break
             if not progressed:
                 break
+
+    # 総件数に届かない場合は、通常掲載の枠の条件を緩めて拾い直す
+    # （こだわり一覧が無い掲載枠などを取りこぼしている可能性がある）
+    if len(shops) < target:
+        for page_html, page_url in fetched_pages:
+            if len(shops) >= target:
+                break
+            add(page_html, page_url, strict=False)
     return shops, total
 
 

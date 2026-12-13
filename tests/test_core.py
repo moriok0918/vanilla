@@ -241,6 +241,24 @@ def test_collect_listing_shops_url_pattern_fallback():
     assert [s["name"] for s in shops] == ["店1", "店2", "店3"]
 
 
+def test_collect_listing_shops_loose_pass_when_short():
+    # こだわり一覧が無い掲載枠は通常パスで落ちるが、総件数に届かなければ拾う
+    base = "https://kanto.qzin.jp/area_3050/biz_1/"
+    page1 = (
+        "<html><body>2件中1～2件目"
+        '<div><h3><a href="/shop1/">店1</a></h3><p>こだわり一覧</p>'
+        "<table><tr><td>給与</td><td>日給1円</td></tr></table></div>"
+        '<div><h3><a href="/shop2/">店2</a></h3><p>紹介文</p>'
+        '<a href="/shop2/">続きを読む</a></div>'
+        "</body></html>"
+    )
+    shops, total = collect_listing_shops(
+        page1, base, fetch_html=lambda u: (_ for _ in ()).throw(RuntimeError())
+    )
+    assert total == 2
+    assert [s["name"] for s in shops] == ["店1", "店2"]
+
+
 def test_sort_by_trial_pay():
     shops = [
         {"name": "未記載", "trial_daily_pay": None, "error": ""},
